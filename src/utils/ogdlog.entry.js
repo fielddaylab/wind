@@ -63,6 +63,31 @@ function slog(app_id, app_version) {
     self.logger = new OGDLogger(String(app_id), String(app_version), LOG_VERSION);
     self.events = WindEvents;
 
+    // OGD 1.0 enrichment: the game's per-event game_state.
+    //
+    // This lives on the wrapper rather than at the four call sites so that
+    // log_level_begin / log_drag_arrow / log_drag_wind / log_level_complete in
+    // gameplayScene.js keep their exact existing shape: the game pushes state
+    // once per tick via setState() and every subsequent event carries it.
+    //
+    //   fm - flags currently meeting their goal  (progress toward the solution)
+    //   nf - flags in this level                 (denominator for fm)
+    //   vc - vectors overlay on   (1/0)
+    //   ai - particles/air overlay on (1/0)
+    //
+    // Two-character keys and 1/0 instead of true/false are deliberate:
+    // game_state is serialised into EVERY event, so each character is paid
+    // dozens of times per session. Measured cost: see test/ogdlog.bytes.js.
+    //
+    // fm/nf are the real progress variable - a Wind level is solved by making
+    // every flag point at its goal - and they appear nowhere in the existing
+    // data. vc/ai appear in COMPLETE.event_data today but NOT on the drag
+    // events, where they matter most: whether the player could see the vector
+    // field changes what a drag means.
+    self.setState = function (state) {
+        self.logger.setGameState(state);
+    };
+
     // Resolves a legacy log_data object to one of WindEvents.
     // The simplelog era encoded a custom event as event:"CUSTOM" plus a numeric
     // event_custom, with the human-readable name inside event_data_complex.

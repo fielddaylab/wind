@@ -83,6 +83,15 @@ const mySlog = new slog("WIND", 1);
 check(mySlog.logger.getSchemaVersion() === DEFAULT_SCHEMA,
       "schema version is the package default (" + DEFAULT_SCHEMA + "), not overridden");
 
+check(typeof mySlog.setState === "function",
+      "the slog wrapper exposes setState() for the OGD 1.0 game_state");
+
+// OGD 1.0 enrichment: gameplayScene.js pushes game_state once per tick via
+// syncGameState() and every later event carries it. The four call sites below
+// are UNCHANGED from the migration - that is the point of putting the state on
+// the wrapper.
+mySlog.setState({ fm: 0, nf: 2, vc: 0, ai: 1 });
+
 // The four real call sites, with their real payload shapes.
 mySlog.log({ level: 0, event: "BEGIN", event_data_complex: JSON.stringify({ 0: false, 1: false }) });
 mySlog.log({ level: 0, event: "CUSTOM", event_custom: 1,
@@ -110,8 +119,29 @@ check(JSON.stringify(events.map(e => e.event_name)) ===
       JSON.stringify(["BEGIN", "FLAG_RELEASE", "WIND_RELEASE", "COMPLETE"]),
       "event names preserved from the simplelog era (CUSTOM resolved to its real name)");
 check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
+// Pin the actual catalog codes. A mistyped OGDEvents path yields undefined
+// silently, and a plausible-but-wrong code is worse than a crash: it
+// mis-aligns this game against every other game in cross-game analyses.
+check(JSON.stringify(events.map(e => e.event_id)) === JSON.stringify([3100, 4105, 4603, 3101]),
+      "event_ids are the reserved catalog codes 3100/4105/4603/3101");
 check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
 check(events.every(e => "game_segment" in e), "game_segment carries the level");
+
+// --- OGD 1.0 enrichment -------------------------------------------------
+check(events.every(e => "game_state" in e), "every event carries game_state");
+const states = events.map(e => JSON.parse(e.game_state));
+check(states.every(s => Object.keys(s).join(",") === "fm,nf,vc,ai"),
+      "game_state has the same four keys on every event (fm,nf,vc,ai), as the schema requires");
+check(states.every(s => ["fm", "nf", "vc", "ai"].every(k => typeof s[k] === "number")),
+      "game_state values are all plain scalars - no arrays, no nesting");
+check(states.every(s => (s.vc === 0 || s.vc === 1) && (s.ai === 0 || s.ai === 1)),
+      "the overlay toggles are sent as 1/0, not true/false (shorter on every event)");
+check(states.every(s => s.fm <= s.nf),
+      "flags-met never exceeds the level's flag count");
+// The state must reach events logged through the legacy wrapper, including the
+// CUSTOM-resolved ones - that is the whole mechanism under test.
+check("game_state" in events.find(e => e.event_name === "WIND_RELEASE"),
+      "game_state reaches events routed through the legacy CUSTOM/event_custom path");
 check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
 // The package serialises event_data to a JSON string on the wire, so parse it
 // back before inspecting the payload.
