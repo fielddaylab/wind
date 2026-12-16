@@ -15,7 +15,7 @@ EXCLUDES := --exclude=./.git --exclude=./.github --exclude=./.gitignore --exclud
 	--exclude=./rsync-exclude --exclude=./node_modules --exclude=./test \
 	--exclude=./package.json --exclude=./package-lock.json
 
-.PHONY: build clean run server bundle test
+.PHONY: build clean run server bundle test bytes
 
 node_modules:
 	npm ci
@@ -28,6 +28,11 @@ bundle: node_modules
 # Checks the bundled logger produces the expected OGD 1.0 request. No network.
 test: bundle
 	node test/ogdlog.smoke.js
+
+# Captures bytes-on-the-wire for the OGD 1.0 enrichment, baseline vs enriched,
+# and fails if the increase reaches 20%. No network.
+bytes: bundle
+	node test/ogdlog.bytes.js
 
 build: bundle
 	rm -rf $(OUT) && mkdir -p $(OUT)

@@ -28,6 +28,8 @@ jobs:
         run: make build
       - name: Logger smoke test
         run: make test
+      - name: OGD 1.0 enrichment byte budget (fails at >=20% over baseline)
+        run: make bytes
       - uses: actions/upload-artifact@v7
         with:
           name: wind-${{ github.sha }}

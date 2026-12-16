@@ -3,3 +3,4 @@
 node_modules/
 dist/
 src/utils/ogdlog.bundle.js
+test/bytes.json

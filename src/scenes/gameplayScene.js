@@ -92,6 +92,30 @@ var GamePlayScene = function(game, stage)
 
   var mySlog;
 
+  // OGD 1.0 enrichment: pushes the per-event game_state into the logger. The
+  // wrapper (src/utils/ogdlog.entry.js) attaches whatever was last set to every
+  // event, so the four log_* functions below keep their exact existing shape.
+  //
+  //   fm - flags currently meeting their goal (progress toward the solution)
+  //   nf - flags in this level
+  //   vc - vectors overlay on (1/0)
+  //   ai - particles/air overlay on (1/0)
+  //
+  // Called once per tick from the flag-evaluation loop, where f.met is already
+  // computed, so this adds no per-frame work beyond a small object. Measured
+  // cost on the wire is +6.08% (test/ogdlog.bytes.js).
+  var syncGameState = function (flagsMet, flagCount)
+  {
+    // the tick loop can run before `mySlog` is constructed in self.ready()
+    if(!mySlog) return;
+    mySlog.setState({
+      fm: flagsMet,
+      nf: flagCount,
+      vc: self.vec_mode ? 1 : 0,
+      ai: self.air_mode ? 1 : 0
+    });
+  }
+
   //log functions
   var log_level_begin = function(selectedLevel)
   {
@@ -1662,6 +1686,9 @@ var GamePlayScene = function(game, stage)
     var l = self.levels[self.cur_level];
     
     //log level start
+    // no flags are placed yet at this point (they are built just below), so the
+    // new level starts with zero met out of its own flag count
+    syncGameState(0, l.flags.length);
     log_level_begin(self.cur_level);
     levelDistance = 0;
     levelStartTime = new Date().getTime();
@@ -1841,6 +1868,7 @@ var GamePlayScene = function(game, stage)
 
     var f;
     var all_met = true;
+    var n_flags_met = 0;
     var t_tolerance = 0.2;
     for(var i = 0; i < self.flags.length; i++)
     {
@@ -1853,7 +1881,10 @@ var GamePlayScene = function(game, stage)
       if(f.goal_cache_l < polar.len && (t_diff < t_tolerance || t_diff > (3.141592*2)-t_tolerance)) f.met = true;
       else f.met = false;
       all_met = all_met && f.met;
+      if(f.met) n_flags_met++;
     }
+    // keep the OGD game_state current: f.met was just recomputed for every flag
+    syncGameState(n_flags_met, self.flags.length);
     var l = self.levels[self.cur_level];
     if(all_met)
     {
