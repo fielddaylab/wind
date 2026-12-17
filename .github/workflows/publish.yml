@@ -9,14 +9,15 @@ on:
   delete:
   workflow_dispatch:
 
-permissions:
-  contents: read
-  id-token: write
-
 jobs:
   build:
     if: github.event_name != 'delete'
     runs-on: ubuntu-latest
+    # Least privilege: this job checks out the repo and runs repository code
+    # (`make build`, `make test`), so it must NOT hold the OIDC token-issuance
+    # permission the publisher needs. Those are granted per job below.
+    permissions:
+      contents: read
     outputs:
       artifact: wind-${{ github.sha }}
     steps:
@@ -36,6 +37,11 @@ jobs:
 
   preview:
     needs: build
+    # The publisher authenticates to the Vault CDN with an OIDC token, so the
+    # permission lives on the job that calls it rather than on the whole workflow.
+    permissions:
+      contents: read
+      id-token: write
     uses: VaultLearningGames/vault-publisher/.github/workflows/publish-preview.yml@v1
     with:
       game: wind
@@ -43,6 +49,11 @@ jobs:
 
   remove-preview:
     if: github.event_name == 'delete'
+    # The publisher authenticates to the Vault CDN with an OIDC token, so the
+    # permission lives on the job that calls it rather than on the whole workflow.
+    permissions:
+      contents: read
+      id-token: write
     uses: VaultLearningGames/vault-publisher/.github/workflows/publish-preview.yml@v1
     with:
       game: wind

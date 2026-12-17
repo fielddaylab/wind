@@ -21,7 +21,21 @@ class FakeXHR {
     constructor() { this.readyState = 0; this.status = 0; this.responseText = ""; }
     open(method, url) { this.method = method; this.url = url; }
     setRequestHeader(k, v) { this.headers = Object.assign(this.headers || {}, { [k]: v }); }
-    send(body) { sent.push({ method: this.method, url: this.url, headers: this.headers, body }); }
+    send(body) {
+        sent.push({ method: this.method, url: this.url, headers: this.headers, body });
+        // Answer like the real log.php does. The logger holds a `_flushing` latch that
+        // it only clears in onreadystatechange on DONE (OGDLogger.js), so a stub that
+        // never responds leaves the logger permanently mid-flush and every event after
+        // the first silently stops being delivered. A stub that cannot deliver twice
+        // cannot test delivery. The handler is attached AFTER send() by the logger, so
+        // the response is dispatched asynchronously.
+        setTimeout(() => {
+            this.readyState = FakeXHR.DONE;
+            this.status = 200;
+            this.responseText = "SUCCESS: logged";
+            if (typeof this.onreadystatechange === "function") this.onreadystatechange();
+        }, 0);
+    }
 }
 FakeXHR.DONE = 4;
 
@@ -84,46 +98,82 @@ check(mySlog.logger.getSchemaVersion() === DEFAULT_SCHEMA,
       "schema version is the package default (" + DEFAULT_SCHEMA + "), not overridden");
 
 // The four real call sites, with their real payload shapes.
-mySlog.log({ level: 0, event: "BEGIN", event_data_complex: JSON.stringify({ 0: false, 1: false }) });
-mySlog.log({ level: 0, event: "CUSTOM", event_custom: 1,
-    event_data_complex: JSON.stringify({ event_custom: "FLAG_RELEASE", startPosition: { x: 1, y: 2 },
-        endPosition: { x: 3, y: 4 }, time: 0.8, startVector: {}, endVector: {}, goalVector: {} }) });
-mySlog.log({ level: 0, event: "CUSTOM", event_custom: 2,
-    event_data_complex: JSON.stringify({ event_custom: "WIND_RELEASE", startPosition: { x: 1, y: 2 },
-        endPosition: { x: 3, y: 4 }, time: 1.2, orientation: "N", flags: {} }) });
-mySlog.log({ event: "COMPLETE", level: 0,
-    event_data_complex: JSON.stringify({ levelTime: 42, vectorsEnabled: true, particlesEnabled: false }) });
-mySlog.flush();
+function logTheRealEvents() {
+    mySlog.log({ level: 0, event: "BEGIN", event_data_complex: JSON.stringify({ 0: false, 1: false }) });
+    mySlog.log({ level: 0, event: "CUSTOM", event_custom: 1,
+        event_data_complex: JSON.stringify({ event_custom: "FLAG_RELEASE", startPosition: { x: 1, y: 2 },
+            endPosition: { x: 3, y: 4 }, time: 0.8, startVector: {}, endVector: {}, goalVector: {} }) });
+    mySlog.log({ level: 0, event: "CUSTOM", event_custom: 2,
+        event_data_complex: JSON.stringify({ event_custom: "WIND_RELEASE", startPosition: { x: 1, y: 2 },
+            endPosition: { x: 3, y: 4 }, time: 1.2, orientation: "N", flags: {} }) });
+    mySlog.log({ event: "COMPLETE", level: 0,
+        event_data_complex: JSON.stringify({ levelTime: 42, vectorsEnabled: true, particlesEnabled: false }) });
+}
 
-check(sent.length === 1, "logger produced exactly one batched request");
-const req = sent[0];
-const params = new URLSearchParams(req.body);
-const events = JSON.parse(Buffer.from(params.get("data"), "base64").toString("utf8"));
-const url = new URL(req.url);
+// Delivery must be established under the REAL calling pattern. The hand-rolled
+// src/utils/simplelog.js:27 called self.flush() inside every log(), so an event was
+// on the wire as soon as it was logged. The package does NOT flush synchronously --
+// it queues and schedules one (OGDLogger.js: `setTimeout(() => this.flush(), 0)` on
+// logEvent). src/scenes/gameplayScene.js never calls mySlog.flush(), so a test that
+// flushes itself proves delivery on a path the game never takes and would still pass
+// if the adapter lost its delivery entirely.
+//
+// So: log exactly as gameplay does, call NOTHING else, and let the event loop run.
+// A setTimeout(0) in this test is queued after the logger's own, so by the time it
+// runs the flush must already have happened.
+function drain() { return new Promise((resolve) => setTimeout(resolve, 0)); }
 
-check(req.method === "POST", "POSTs");
-check(url.searchParams.get("game_id") === "WIND", "game_id=WIND");
-check(params.get("log_version") === "1", "log_version sent as a session form field");
-check(params.get("session_id") && params.get("session_id").length === 17, "17-digit session_id");
-check(events.length === 4, "all four events in the batch");
-check(JSON.stringify(events.map(e => e.event_name)) ===
-      JSON.stringify(["BEGIN", "FLAG_RELEASE", "WIND_RELEASE", "COMPLETE"]),
-      "event names preserved from the simplelog era (CUSTOM resolved to its real name)");
-check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
-check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
-check(events.every(e => "game_segment" in e), "game_segment carries the level");
-check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
-// The package serialises event_data to a JSON string on the wire, so parse it
-// back before inspecting the payload.
-const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
-check(events.every(e => !("level" in dataOf(e))),
-      "level moved out of event_data into game_segment");
-check(JSON.parse(dataOf(events[1]).event_data_complex).startPosition.x === 1,
-      "original event_data_complex payload preserved verbatim");
+(async function main() {
+    logTheRealEvents();
 
-// Endpoint must be whatever the module ships with -- this port sets no override.
-check(url.origin + url.pathname === DEFAULT_ENDPOINT,
-      "endpoint is the package default (" + DEFAULT_ENDPOINT + "), not overridden by the game");
+    // Nothing may be on the wire yet, and nothing may be lost: the batch is queued.
+    check(sent.length === 0, "nothing is sent synchronously (the package queues, as it documents)");
 
-console.log(failures === 0 ? "\nPASS" : "\n" + failures + " FAILURE(S)");
-process.exit(failures === 0 ? 0 : 1);
+    await drain();
+
+    check(sent.length === 1,
+          "gameplay's own calls deliver with NO explicit flush() (the game never calls flush)");
+    if (sent.length !== 1) {
+        console.log("\n" + failures + " FAILURE(S)");
+        process.exit(1);
+    }
+
+    const req = sent[0];
+    const params = new URLSearchParams(req.body);
+    const events = JSON.parse(Buffer.from(params.get("data"), "base64").toString("utf8"));
+    const url = new URL(req.url);
+
+    check(req.method === "POST", "POSTs");
+    check(url.searchParams.get("game_id") === "WIND", "game_id=WIND");
+    check(params.get("log_version") === "1", "log_version sent as a session form field");
+    check(params.get("session_id") && params.get("session_id").length === 17, "17-digit session_id");
+    check(events.length === 4, "all four events in the batch");
+    check(JSON.stringify(events.map(e => e.event_name)) ===
+          JSON.stringify(["BEGIN", "FLAG_RELEASE", "WIND_RELEASE", "COMPLETE"]),
+          "event names preserved from the simplelog era (CUSTOM resolved to its real name)");
+    check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
+    check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
+    check(events.every(e => "game_segment" in e), "game_segment carries the level");
+    check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
+    // The package serialises event_data to a JSON string on the wire, so parse it
+    // back before inspecting the payload.
+    const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
+    check(events.every(e => !("level" in dataOf(e))),
+          "level moved out of event_data into game_segment");
+    check(JSON.parse(dataOf(events[1]).event_data_complex).startPosition.x === 1,
+          "original event_data_complex payload preserved verbatim");
+
+    // Endpoint must be whatever the module ships with -- this port sets no override.
+    check(url.origin + url.pathname === DEFAULT_ENDPOINT,
+          "endpoint is the package default (" + DEFAULT_ENDPOINT + "), not overridden by the game");
+
+    // A later event must also reach the wire on its own, so delivery is not a
+    // one-off that happens to work for the first batch only.
+    mySlog.log({ event: "COMPLETE", level: 1,
+        event_data_complex: JSON.stringify({ levelTime: 7, vectorsEnabled: true, particlesEnabled: false }) });
+    await drain();
+    check(sent.length === 2, "a later event delivers on its own too (no flush() call)");
+
+    console.log(failures === 0 ? "\nPASS" : "\n" + failures + " FAILURE(S)");
+    process.exit(failures === 0 ? 0 : 1);
+})();
