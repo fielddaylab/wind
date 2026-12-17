@@ -151,17 +151,88 @@ function drain() { return new Promise((resolve) => setTimeout(resolve, 0)); }
     check(JSON.stringify(events.map(e => e.event_name)) ===
           JSON.stringify(["BEGIN", "FLAG_RELEASE", "WIND_RELEASE", "COMPLETE"]),
           "event names preserved from the simplelog era (CUSTOM resolved to its real name)");
-    check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
     check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
-    check(events.every(e => "game_segment" in e), "game_segment carries the level");
+    check(events.every(e => "game_segment" in e), "game_segment is present on every event");
     check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
+
+    // --- each event's ACTUAL code, paired by position AND name -------------
+    // `typeof event_id === "number"` only catches an undefined OGDEvents path.
+    // Both this test and src/utils/ogdlog.entry.js read the SAME WindEvents
+    // map, so a wrong-but-valid mapping would satisfy a type check in both
+    // places and ship silently. Naming the expected enum path per event breaks
+    // that agreement: the test now states what each event MUST be rather than
+    // echoing whatever the map says. It matters here because FLAG_RELEASE and
+    // WIND_RELEASE arrive as bare numeric event_custom codes (1 and 2) that
+    // resolveEvent() has to map correctly, and they take DIFFERENT verbs
+    // (EndRotateObject vs AdjustParameter) that are easy to transpose. The name
+    // is asserted alongside the code so a reordering fails loudly instead of
+    // quietly checking the wrong row.
+    const EXPECTED_EVENTS = [
+        ["BEGIN",        OGDEvents.Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel],
+        ["FLAG_RELEASE", OGDEvents.PlayerAction.PuzzleConstructedResponse.EndRotateObject],
+        ["WIND_RELEASE", OGDEvents.PlayerAction.Simulation.AdjustParameter],
+        ["COMPLETE",     OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel],
+    ];
+    check(events.length === EXPECTED_EVENTS.length,
+          "the batch holds exactly the " + EXPECTED_EVENTS.length + " events asserted below");
+    EXPECTED_EVENTS.forEach(([name, id], i) => {
+        const e = events[i] || {};
+        check(e.event_name === name && e.event_id === id,
+              "events[" + i + "] is " + name + " carrying event_id " + id +
+              " (got " + e.event_name + "/" + e.event_id + ")");
+    });
+
+    // --- literal pins: catch a silent upstream RENUMBERING -----------------
+    // Every assertion above is expressed in enum paths, so it follows the
+    // package wherever it goes -- if opengamedata-log-js renumbered
+    // StartSegmentLevel, the game and this test would move together and nothing
+    // would fail, while every already-collected row in the database kept the old
+    // code. These literals are the only check that can see that happen. There is
+    // no documented code table in this repo's readme.md to assert against, so
+    // the literal lives here with the enum it must equal named beside it.
+    // Verified against opengamedata-log-js 3.0.0-rc1 (package.json dependency).
+    check(OGDEvents.Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel === 3100,
+          "package code pin: Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel === 3100");
+    check(OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel === 3101,
+          "package code pin: Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel === 3101");
+    check(OGDEvents.PlayerAction.PuzzleConstructedResponse.EndRotateObject === 4105,
+          "package code pin: PlayerAction.PuzzleConstructedResponse.EndRotateObject === 4105");
+    check(OGDEvents.PlayerAction.Simulation.AdjustParameter === 4603,
+          "package code pin: PlayerAction.Simulation.AdjustParameter === 4603");
+
     // The package serialises event_data to a JSON string on the wire, so parse it
     // back before inspecting the payload.
     const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
+    const segOf = (e) => typeof e.game_segment === "string" ? JSON.parse(e.game_segment) : (e.game_segment || {});
     check(events.every(e => !("level" in dataOf(e))),
           "level moved out of event_data into game_segment");
     check(JSON.parse(dataOf(events[1]).event_data_complex).startPosition.x === 1,
           "original event_data_complex payload preserved verbatim");
+
+    // --- payload VALUES, not just presence ---------------------------------
+    // Every log() call above passed level: 0, and the adapter must move it into
+    // the game segment rather than drop it. Asserting the VALUE (not just the
+    // key) proves the level the game set is the level that reaches the wire.
+    check(events.every(e => segOf(e).level === 0),
+          "game_segment carries level 0 -- the level every log() call above set");
+
+    const wBegin = JSON.parse(dataOf(events[0]).event_data_complex);
+    check(wBegin["0"] === false && wBegin["1"] === false,
+          "BEGIN event_data round-trips its {0: false, 1: false} payload");
+
+    const flag = JSON.parse(dataOf(events[1]).event_data_complex);
+    check(flag.startPosition.x === 1 && flag.startPosition.y === 2 &&
+          flag.endPosition.x === 3 && flag.endPosition.y === 4 && flag.time === 0.8,
+          "FLAG_RELEASE event_data round-trips startPosition {1,2} -> endPosition {3,4}, time=0.8");
+
+    const windEvt = JSON.parse(dataOf(events[2]).event_data_complex);
+    check(windEvt.time === 1.2 && windEvt.orientation === "N" &&
+          windEvt.startPosition.x === 1 && windEvt.endPosition.y === 4,
+          "WIND_RELEASE event_data round-trips time=1.2, orientation=N and both positions");
+
+    const wDone = JSON.parse(dataOf(events[3]).event_data_complex);
+    check(wDone.levelTime === 42 && wDone.vectorsEnabled === true && wDone.particlesEnabled === false,
+          "COMPLETE event_data round-trips levelTime=42, vectorsEnabled=true, particlesEnabled=false");
 
     // Endpoint must be whatever the module ships with -- this port sets no override.
     check(url.origin + url.pathname === DEFAULT_ENDPOINT,
